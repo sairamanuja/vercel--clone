@@ -1,0 +1,7 @@
+{
+  "name": "@vercel-clone/shared",
+  "version": "1.0.0",
+  "description": "Shared types and constants used by both API and dashboard",
+  "main": "src/index.js",
+  "scripts": {}
+}

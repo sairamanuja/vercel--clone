@@ -1,0 +1,90 @@
+// This is the Prisma schema — it describes our database tables
+// After editing this file, run "npx prisma migrate dev" to apply changes to your local DB
+// or "npx prisma db push" during early development when you don't need migration history
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id           String    @id @default(uuid())
+  email        String    @unique
+  name         String
+  // githubId is how we identify returning users during OAuth
+  // GitHub's user IDs never change even if the username changes
+  githubId     String    @unique
+  // TODO: encrypt this token before storing — right now it's plain text which is bad
+  // Use something like AES-256 with a key stored in AWS Secrets Manager
+  githubToken  String
+  avatarUrl    String?   // optional because some GitHub users don't have a profile picture
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  projects     Project[]
+}
+
+model Project {
+  id           String        @id @default(uuid())
+  name         String        // display name, e.g. "my-portfolio"
+  repoUrl      String        // full GitHub URL, e.g. "https://github.com/user/my-portfolio"
+  branch       String        @default("main")
+  buildCommand String        @default("npm run build")
+  outputDir    String        @default("dist") // the folder we upload to S3 after building
+  // subdomain is the unique slug used for routing: "my-portfolio" -> my-portfolio.myvercel.dev
+  subdomain    String        @unique
+  userId       String
+  user         User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+
+  deployments  Deployment[]
+  envVariables EnvVariable[]
+}
+
+enum DeploymentStatus {
+  QUEUED    // job sent to SQS, waiting for a builder to pick it up
+  BUILDING  // Fargate task is running the build right now
+  READY     // build succeeded, files are in S3, site is live
+  FAILED    // build exited with a non-zero code
+}
+
+model Deployment {
+  id            String           @id @default(uuid())
+  projectId     String
+  project       Project          @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  commitHash    String
+  commitMessage String?          // optional because manual deploys might not have a message
+  status        DeploymentStatus @default(QUEUED)
+  // s3Path is null until the build finishes and uploads successfully
+  // format: "builds/<projectId>/<deploymentId>/"
+  s3Path        String?
+  // full text of the build output — can be large, that's fine for now
+  // TODO: stream logs to CloudWatch and just store a link here
+  buildLogs     String?          @db.Text
+  buildDuration Int?             // in seconds, null until build is done
+  // only one deployment per project should have isActive=true
+  // when we promote a new build, we set isActive=false on the old one
+  isActive      Boolean          @default(false)
+  createdAt     DateTime         @default(now())
+  updatedAt     DateTime         @updatedAt
+}
+
+model EnvVariable {
+  id        String   @id @default(uuid())
+  key       String   // e.g. "NEXT_PUBLIC_API_URL"
+  // TODO: encrypt this value — storing API keys as plain text is a security risk
+  // Candidate: encrypt with a per-project key stored in AWS KMS
+  value     String
+  projectId String
+  project   Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // A project can't have two env vars with the same key name
+  @@unique([key, projectId])
+}

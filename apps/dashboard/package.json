@@ -1,0 +1,21 @@
+{
+  "name": "@vercel-clone/dashboard",
+  "version": "1.0.0",
+  "description": "Next.js dashboard for managing deployments",
+  "scripts": {
+    "dev": "next dev -p 3000",
+    "build": "next build",
+    "start": "next start -p 3000",
+    "lint": "next lint"
+  },
+  "dependencies": {
+    "@vercel-clone/shared": "*",
+    "next": "^16.2.4",
+    "react": "^19.2.5",
+    "react-dom": "^19.2.5"
+  },
+  "devDependencies": {
+    "eslint": "^8.56.0",
+    "eslint-config-next": "^14.0.4"
+  }
+}

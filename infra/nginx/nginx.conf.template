@@ -1,0 +1,34 @@
+# nginx.conf.template - this file is NOT used directly
+# generate-config.js reads the current deployments from the API and renders this into a real nginx.conf
+# We use a template so the generator only has to fill in the server blocks, not rewrite everything
+
+worker_processes auto;
+error_log /var/log/nginx/error.log warn;
+pid /var/run/nginx.pid;
+
+events {
+    worker_connections 1024;
+}
+
+http {
+    include       /etc/nginx/mime.types;
+    default_type  application/octet-stream;
+
+    # Log format includes the host header so we can see which subdomain was hit
+    log_format main '$remote_addr - [$time_local] "$request" $status "$http_host"';
+    access_log /var/log/nginx/access.log main;
+
+    sendfile on;
+    keepalive_timeout 65;
+
+    # Catch-all for unknown subdomains - return 404 instead of leaking server info
+    server {
+        listen 80 default_server;
+        return 404;
+    }
+
+    # === GENERATED SERVER BLOCKS START ===
+    # generate-config.js replaces this comment with one server block per deployment
+    {{SERVER_BLOCKS}}
+    # === GENERATED SERVER BLOCKS END ===
+}

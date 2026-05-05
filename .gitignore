@@ -1,0 +1,30 @@
+# Dependencies - never commit node_modules
+node_modules/
+
+# Environment files - contain secrets, never commit these
+.env
+.env.local
+.env.production
+
+# Build outputs
+.next/
+dist/
+build/
+out/
+
+# Logs - generated at runtime
+*.log
+npm-debug.log*
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Editor files
+.vscode/
+.idea/
+*.swp
+
+# AWS credentials - absolutely never commit these
+.aws/
+credentials
