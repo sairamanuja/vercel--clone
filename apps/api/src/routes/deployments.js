@@ -1,52 +1,70 @@
 const express = require('express');
+const prisma = require('../lib/prisma');
+const requireAuth = require('../middleware/auth');
+
 const router = express.Router();
-const deploymentService = require('../services/deploymentService');
 
-// GET /api/deployments - list all deployments (optionally filter by project)
-router.get('/', async (req, res, next) => {
+// GET /api/deployments/:id
+// Returns full deployment details including build logs
+// We check the user owns the project before returning anything
+router.get('/:id', requireAuth, async (req, res) => {
   try {
-    const { projectId } = req.query;
-    const deployments = await deploymentService.listDeployments(projectId);
-    res.json({ deployments });
-  } catch (err) {
-    // Pass to error handler middleware instead of crashing the server
-    next(err);
-  }
-});
-
-// GET /api/deployments/:id - get one deployment with its status and logs URL
-router.get('/:id', async (req, res, next) => {
-  try {
-    const deployment = await deploymentService.getDeployment(req.params.id);
+    const deployment = await prisma.deployment.findUnique({
+      where: { id: req.params.id },
+      // Include the project so we can check ownership
+      include: {
+        project: {
+          select: { id: true, name: true, subdomain: true, userId: true },
+        },
+      },
+    });
 
     if (!deployment) {
       return res.status(404).json({ error: 'Deployment not found' });
     }
 
+    // Make sure this deployment's project belongs to the requesting user
+    // Without this check, any logged-in user could read anyone's build logs
+    if (deployment.project.userId !== req.user.id) {
+      return res.status(403).json({ error: 'You do not have access to this deployment' });
+    }
+
     res.json({ deployment });
   } catch (err) {
-    next(err);
+    console.error('Error fetching deployment:', err.message);
+    res.status(500).json({ error: err.message });
   }
 });
 
-// POST /api/deployments - trigger a new deployment manually (not via webhook)
-router.post('/', async (req, res, next) => {
+// GET /api/deployments/:id/logs
+// Returns just the raw build logs as plain text
+// Plain text is easier to display in a terminal-style log viewer on the frontend
+router.get('/:id/logs', requireAuth, async (req, res) => {
   try {
-    const { projectId, branch, commitSha } = req.body;
+    const deployment = await prisma.deployment.findUnique({
+      where: { id: req.params.id },
+      select: {
+        buildLogs: true,
+        status: true,
+        project: { select: { userId: true } },
+      },
+    });
 
-    if (!projectId || !branch) {
-      return res.status(400).json({ error: 'projectId and branch are required' });
+    if (!deployment) {
+      return res.status(404).json({ error: 'Deployment not found' });
     }
 
-    const deployment = await deploymentService.createDeployment({ projectId, branch, commitSha });
+    if (deployment.project.userId !== req.user.id) {
+      return res.status(403).json({ error: 'You do not have access to this deployment' });
+    }
 
-    console.log('Manual deployment triggered for project:', projectId);
-
-    // 202 means "accepted" - the job is queued but not done yet
-    // This is more accurate than 201 because the build happens asynchronously
-    res.status(202).json({ deployment });
+    // Send as plain text so the browser/frontend can display it directly
+    // without needing to unwrap a JSON object
+    res.type('text/plain');
+    res.send(deployment.buildLogs || '(no logs yet — build may still be starting)');
   } catch (err) {
-    next(err);
+    console.error('Error fetching logs:', err.message);
+    res.status(500).json({ error: err.message });
   }
 });
 

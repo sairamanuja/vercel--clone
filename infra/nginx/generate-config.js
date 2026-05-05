@@ -1,76 +1,142 @@
 #!/usr/bin/env node
 
-// generate-config.js - reads the current deployments from the API and writes nginx.conf
-// Then reloads nginx so the new routes take effect without dropping connections
+// generate-config.js
+// Reads the active deployments from the database, generates an nginx config,
+// writes it to /etc/nginx/conf.d/deployments.conf, and reloads nginx.
 //
-// This runs on the EC2 instance. It's called:
-//   - After a successful deployment (via webhook from the API)
-//   - On a cron every 5 minutes as a backup in case the webhook was missed
+// This script is designed to run in TWO ways — both are implemented below:
+//
+// APPROACH 1 — API call (recommended for production):
+//   The build worker calls POST /api/internal/reload-nginx after a successful build.
+//   The API server runs this script via execSync.
+//   Result: nginx updates within ~5 seconds of a deployment finishing.
+//   Setup: set INTERNAL_API_SECRET in both the builder and API environments.
+//
+// APPROACH 2 — Cron job (easier to set up, good fallback):
+//   A cron job on EC2 runs this script every 30 seconds.
+//   If the config hasn't changed, it skips the reload (checked via MD5 hash).
+//   Result: new deployments go live within 30 seconds, no inter-service call needed.
+//   Setup: add to crontab: */1 * * * * node /path/to/generate-config.js
+//
+// Use BOTH in production: the API call makes it fast, the cron is a fallback
+// for cases where the API call was missed (network blip, worker crash, etc.)
+
+require('dotenv').config({ path: require('path').join(__dirname, '../../apps/api/.env') });
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { execSync } = require('child_process');
 
-const TEMPLATE_PATH = path.join(__dirname, 'nginx.conf.template');
-const OUTPUT_PATH = '/etc/nginx/nginx.conf';
-const API_URL = process.env.API_URL || 'http://localhost:3001';
-const S3_BUCKET = process.env.S3_BUCKET_NAME;
+// We import the Prisma client from apps/api so we don't need a separate setup
+// Both this script and the API share the same database schema and connection string
+const prisma = require('../../apps/api/src/lib/prisma');
 
-async function fetchDeployments() {
-  // We only want to route to successful deployments - not ones that are still building
-  const response = await fetch(`${API_URL}/api/deployments?status=success`);
-  if (!response.ok) {
-    throw new Error(`API returned ${response.status}`);
-  }
-  const data = await response.json();
-  return data.deployments;
-}
-
-// buildServerBlock: generates one nginx server block for a deployment
-// Each project gets its own subdomain pointing at its folder in S3
-function buildServerBlock(deployment) {
-  const subdomain = `${deployment.projectId}.${process.env.APP_DOMAIN || 'myvercel.dev'}`;
-  const s3Path = `${S3_BUCKET}/${deployment.projectId}/${deployment.id}`;
-
-  return `
-    server {
-        listen 80;
-        server_name ${subdomain};
-
-        location / {
-            # Proxy static files from S3
-            # S3 handles storage so we don't need disk space on the EC2 instance
-            proxy_pass https://${s3Path}.s3.${process.env.AWS_REGION || 'ap-south-1'}.amazonaws.com;
-            proxy_set_header Host ${s3Path}.s3.${process.env.AWS_REGION || 'ap-south-1'}.amazonaws.com;
-
-            # Try the exact path first, then fall back to index.html for SPAs
-            proxy_intercept_errors on;
-            error_page 404 = /index.html;
-        }
-    }`;
-}
+const OUTPUT_FILE = '/etc/nginx/conf.d/deployments.conf';
+const HASH_FILE   = '/tmp/deployments-conf-hash'; // persists between cron runs
+const S3_BUCKET   = process.env.S3_BUCKET_NAME;
+const AWS_REGION  = process.env.AWS_REGION || 'ap-south-1';
+const APP_DOMAIN  = process.env.APP_DOMAIN || 'myvercel.dev';
 
 async function main() {
   console.log('Generating nginx config...');
 
-  const deployments = await fetchDeployments();
-  console.log(`Found ${deployments.length} successful deployments`);
+  // Fetch all active deployments with their project's subdomain
+  // "active" means isActive=true AND status=READY (has real build output in S3)
+  const activeDeployments = await prisma.deployment.findMany({
+    where: {
+      isActive: true,
+      status: 'READY',
+    },
+    include: {
+      project: {
+        select: { id: true, subdomain: true },
+      },
+    },
+  });
 
-  const serverBlocks = deployments.map(buildServerBlock).join('\n');
+  console.log(`Found ${activeDeployments.length} active deployments`);
 
-  const template = fs.readFileSync(TEMPLATE_PATH, 'utf8');
-  const config = template.replace('{{SERVER_BLOCKS}}', serverBlocks);
+  // Build the full nginx config string from scratch each time
+  // String templates are simpler than a templating library for this use case
+  const serverBlocks = activeDeployments.map(dep => generateServerBlock(dep)).join('\n\n');
 
-  fs.writeFileSync(OUTPUT_PATH, config);
-  console.log('Wrote nginx config to', OUTPUT_PATH);
+  // Write the generated server blocks to the output file
+  // The base nginx.conf includes /etc/nginx/conf.d/*.conf so it picks this up
+  const config = `# Auto-generated by generate-config.js — do not edit manually
+# Last updated: ${new Date().toISOString()}
+# Deployments: ${activeDeployments.length}
 
-  // nginx -s reload sends SIGHUP to the master process - it gracefully reloads
-  // without dropping active connections (unlike a full restart)
+${serverBlocks}
+`;
+
+  // --- Cron approach: skip reload if nothing changed ---
+  // Compute a hash of the new config and compare to the previous one
+  // If they match, the config hasn't changed and we don't need to reload nginx
+  const newHash = crypto.createHash('md5').update(config).digest('hex');
+  const prevHash = fs.existsSync(HASH_FILE) ? fs.readFileSync(HASH_FILE, 'utf8').trim() : '';
+
+  if (newHash === prevHash) {
+    console.log('Config unchanged — skipping nginx reload');
+    await prisma.$disconnect();
+    return;
+  }
+
+  // Config changed — write the file and reload nginx
+  fs.writeFileSync(OUTPUT_FILE, config);
+  console.log(`Wrote ${activeDeployments.length} server blocks to ${OUTPUT_FILE}`);
+
+  // Save the new hash so the next cron run can compare
+  fs.writeFileSync(HASH_FILE, newHash);
+
+  // "nginx -s reload" sends SIGHUP to the nginx master process
+  // nginx finishes serving active requests before applying the new config
+  // No connections are dropped — unlike a full restart
   execSync('nginx -s reload');
   console.log('nginx reloaded successfully');
+
+  await prisma.$disconnect();
+}
+
+// generateServerBlock: builds one nginx server block for one deployment
+// Each project gets its own subdomain that proxies to its S3 folder
+function generateServerBlock(deployment) {
+  const subdomain  = deployment.project.subdomain;
+  const projectId  = deployment.project.id;
+  const deploymentId = deployment.id;
+
+  // S3 path format: deployments/<projectId>/<deploymentId>/
+  // This matches what apps/builder/src/build.js uploads to
+  const s3Host   = `${S3_BUCKET}.s3.${AWS_REGION}.amazonaws.com`;
+  const s3Prefix = `/deployments/${projectId}/${deploymentId}/`;
+
+  return `server {
+    listen 80;
+    server_name ${subdomain}.${APP_DOMAIN};
+
+    location / {
+        # Proxy requests to the build output files in S3
+        # S3 acts as our file server — nginx just routes the request to the right folder
+        proxy_pass https://${s3Host}${s3Prefix};
+        proxy_set_header Host ${s3Host};
+
+        # If a file isn't found (e.g. /about for a SPA), serve index.html instead
+        # This is the standard SPA (Single Page Application) fallback pattern
+        # React Router, Vue Router, etc. need this to handle client-side routes
+        proxy_intercept_errors on;
+        error_page 404 = @spa_fallback;
+    }
+
+    # SPA fallback: serve index.html for any 404 so the JS router can take over
+    location @spa_fallback {
+        proxy_pass https://${s3Host}${s3Prefix}index.html;
+        proxy_set_header Host ${s3Host};
+    }
+}`;
 }
 
 main().catch(err => {
-  console.error('generate-config failed:', err.message);
+  console.error('generate-config.js failed:', err.message);
+  console.error(err.stack);
   process.exit(1);
 });

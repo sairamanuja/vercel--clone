@@ -210,4 +210,78 @@ router.post('/:id/deploy', requireAuth, async (req, res) => {
   }
 });
 
+// POST /api/projects/:id/rollback/:deploymentId
+// Switches the active deployment back to a previous one
+// Useful when a new deploy breaks something and you want to go back immediately
+router.post('/:id/rollback/:deploymentId', requireAuth, async (req, res) => {
+  try {
+    const { id: projectId, deploymentId } = req.params;
+
+    // Make sure the project belongs to the requesting user
+    const project = await prisma.project.findFirst({
+      where: { id: projectId, userId: req.user.id },
+    });
+
+    if (!project) {
+      return res.status(404).json({ error: 'Project not found' });
+    }
+
+    // Find the deployment and confirm it belongs to this project
+    const deployment = await prisma.deployment.findFirst({
+      where: { id: deploymentId, projectId: projectId },
+    });
+
+    if (!deployment) {
+      return res.status(404).json({ error: 'Deployment not found for this project' });
+    }
+
+    // A FAILED deployment has no build output in S3 — there's nothing to serve
+    if (deployment.status === 'FAILED') {
+      return res.status(400).json({ error: 'Cannot rollback to a failed deployment — it has no build output' });
+    }
+
+    // Only READY deployments have files in S3 and can actually be served
+    if (deployment.status !== 'READY') {
+      return res.status(400).json({
+        error: `Cannot rollback to a deployment with status "${deployment.status}". Only READY deployments can be activated.`,
+      });
+    }
+
+    // Don't rollback to the deployment that's already live
+    if (deployment.isActive) {
+      return res.status(400).json({ error: 'This deployment is already the active one' });
+    }
+
+    // Step 1: deactivate all deployments for this project
+    await prisma.deployment.updateMany({
+      where: { projectId: projectId },
+      data: { isActive: false },
+    });
+
+    // Step 2: activate the target deployment
+    await prisma.deployment.update({
+      where: { id: deploymentId },
+      data: { isActive: true },
+    });
+
+    console.log(`Rolled back project ${project.name} to deployment ${deploymentId}`);
+
+    // TODO: trigger nginx config reload so traffic switches immediately
+    // Options:
+    //   1. Call POST /api/internal/reload-nginx (fast, ~5 seconds)
+    //   2. Let the cron job pick it up within 30 seconds (simpler, no extra call)
+    // For now the cron job handles it
+
+    res.json({
+      message: 'Rollback successful',
+      deploymentId: deploymentId,
+      projectId: projectId,
+    });
+
+  } catch (err) {
+    console.error('Rollback error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 module.exports = router;
